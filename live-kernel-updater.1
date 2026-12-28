@@ -1,4 +1,4 @@
-.TH LIVE-KERNEL-UPDATER 1 "2026-06-08" "Version 26.06.2" "antiX/MX Documentation"
+.TH LIVE-KERNEL-UPDATER 1 "2026-12-26" "Version 26.12.1" "antiX/MX Documentation"
 .nh
 .ad l
 .SH NAME
@@ -76,9 +76,44 @@ boot are marked with \fB?\fR.
 .TP
 \fBSelect new kernel\fR
 When an update or add action is chosen and more than one kernel is available,
-a list is presented.  The kernel being replaced is marked with \fB*\fR.
+a list is presented.  The title says whether the selected kernel replaces
+an existing one or is added.  The kernel being replaced is marked with
+\fB*\fR.  Selecting that same kernel again only rebuilds its initrd.
 When adding a new vmlinuzN on a running live system, the currently running
 kernel is marked with \fB*\fR.
+.IP
+Kernels with a Secure Boot signature are marked as \fBsigned\fR.  See
+\fBSECURE BOOT\fR below.
+.TP
+\fBPerform another operation?\fR
+After each operation the kernels that are now on the live system are listed.
+Select \fByes\fR to go back to the menu, for example to add another kernel.
+Nothing is left mounted while this question is open.
+.SH SAFE WRITING AND FREE SPACE
+New files are first written to the live system under a temporary name
+(\fI.lku\-new.*\fR), flushed to the device and compared.  Only then do they
+replace the old files.  If the live\-usb is unplugged or the power fails while
+the new files are written, the old kernel and initrd stay usable.  Temporary
+files left over from an interrupted run are removed by the next run.
+.PP
+This needs enough free space for the new kernel and initrd (about 45 MiB) next
+to the old ones.  If there is not enough free space the tool stops before
+anything is changed and shows how much is needed.
+.PP
+Encrypted live\-usbs have a small unencrypted boot partition.  If the new
+kernel and initrd do not both fit next to the old ones, an update replaces one
+file after the other and shows a warning.  Do not unplug the live\-usb or power
+off until this is done.
+.PP
+In multi\-kernel mode no backup of a replaced kernel is kept.  There is a
+warning before the only kernel on the live system is replaced.  To keep it, use
+\fBAdd new kernel\fR instead.
+.SH SECURE BOOT
+Kernels without a signature do not boot while Secure Boot is turned on.  If the
+running system was started with Secure Boot, the newest signed kernel is
+the default in the kernel list, and installing an unsigned kernel must be
+confirmed.  The tool only checks if there is a signature, not if the firmware or
+\fBshim\fR accepts its key.
 .SH OPTIONS
 .TP
 \fB\-C\fR, \fB\-\-color=\fR\fIscheme\fR
@@ -89,7 +124,8 @@ Set the color scheme.  Valid values: \fBoff\fR, \fBlow\fR, \fBlow1\fR, \fBbw\fR,
 The live\-usb device to update.  Use \fBlive\fR to explicitly target the running
 live system.  A block device path (e.g. \fI/dev/sdb1\fR) causes the tool to
 mount and update that device.  A directory path (e.g. \fI/mnt/usb\fR) is used
-directly as the live mount point without mounting.
+directly without mounting.  It does not need to be a mount point: a directory
+with the files of an extracted ISO works too.
 Do not use the directory form with LUKS\-encrypted live\-USBs: a LUKS device
 requires two separate mount points (unencrypted boot partition and LUKS
 container) which cannot be expressed as a single directory path.  Use the
@@ -182,8 +218,10 @@ is not auto\-detected.
 \fB\-U\fR, \fB\-\-no\-ucode\fR[\fB=\fIlist\fR]
 Skip microcode refresh when repacking the initrd.
 \fIlist\fR is \fBamd\fR, \fBintel\fR, or \fBamd,intel\fR (default: both).
-CLI uses union semantics: it adds to whatever the flag files already disable
-rather than replacing them.
+CLI uses union semantics: it adds to whatever the flag files (see \fBFILES\fR)
+already disable rather than replacing them.
+The persistent per\-vendor state can also be toggled interactively from the
+TUI action menu.
 .TP
 \fB\-v\fR, \fB\-\-version\fR
 Show version information and exit.
@@ -209,6 +247,18 @@ Default initrd template used when rebuilding the initrd.  Falls back to
 \fI/usr/lib/iso\-template/initrd.gz\fR if not found.  When
 targeting an external USB the template inside the squashfs image is
 preferred to ensure the correct distro version is used.
+.TP
+\fI/etc/live\-kernel\-updater/no\-ucode\-amd\fR
+Persistent flag file: when present, AMD microcode refresh is skipped on every
+run.  Created and removed via the \fBDisable/Enable AMD microcode\fR entry in
+the TUI action menu, or suppressed for the current session only with
+\fB\-\-no\-ucode=amd\fR.
+.TP
+\fI/etc/live\-kernel\-updater/no\-ucode\-intel\fR
+Persistent flag file: when present, Intel microcode refresh is skipped on every
+run.  Created and removed via the \fBDisable/Enable Intel microcode\fR entry in
+the TUI action menu, or suppressed for the current session only with
+\fB\-\-no\-ucode=intel\fR.
 .TP
 \fI/etc/live/config/persist\-root\fR
 Flag file written by the live init when root persistence is active.

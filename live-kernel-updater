@@ -13,8 +13,8 @@
 #      VERSION="2.30.04-2302"
 # VERSION_DATE="Sat, 25 Feb 2023 12:45:10 -0500"
 
-      VERSION="26.06.2"
- VERSION_DATE="Mon, 08 Jun 2026 06:01:32 -0400"
+      VERSION="26.12.1"
+ VERSION_DATE="Fri, 01 Jan 2027 06:00:26 -0500"
 
         ME="live-kernel-updater"
     MY_DIR=$(dirname "$(readlink -f $0)")
@@ -54,6 +54,9 @@ test -d "$domain_dir" && export TEXTDOMAINDIR=$domain_dir
           IOLD_EXT=".iold"
           IBAD_EXT=".ibad"
            MD5_EXT=".md5"
+
+          # Prefix of new files while they are written (hidden: never seen as a kernel)
+        STAGE_PRE=".lku-new."
 
           # For linuxfs file (right after a remaster)
            NEW_EXT=".new"
@@ -222,6 +225,34 @@ List
 }
 
 #------------------------------------------------------------------------------
+# Print "signed" or "unsigned"; print nothing if we can't tell.  This does not
+# check whether the key is known to the firmware or to shim.
+#------------------------------------------------------------------------------
+kernel_signature() {
+    local file=$1 out
+    test -r "$file" && command -v sbverify >/dev/null 2>&1 || return
+    out=$(LC_ALL=C.UTF-8 sbverify --list "$file" 2>&1)
+    case "$out" in
+        *"No signature"*) echo unsigned ;;
+           *"signature "*) echo signed   ;;
+    esac
+}
+
+#------------------------------------------------------------------------------
+# True if the running system was booted with Secure Boot turned on.  The first
+# 4 bytes of the efi variable are attributes, the 5th is the value.
+#------------------------------------------------------------------------------
+secure_boot_on() {
+    local file val
+    for file in /sys/firmware/efi/efivars/SecureBoot-*; do
+        test -r "$file" || continue
+        val=$(od -An -tu1 -j4 -N1 "$file" 2>/dev/null)
+        [ "${val// /}" = 1 ] && return 0
+    done
+    return 1
+}
+
+#------------------------------------------------------------------------------
 # Write vmlinuzX.ver sidecar file for GRUB menu display (MX mode only).
 # KERNEL_VERSION holds a human-readable version+date string; KERNEL_LABEL
 # is "signed" when sbverify detects a Secure Boot signature, else empty.
@@ -249,14 +280,17 @@ write_vmlinuz_ver() {
 
     # Secure Boot signature check
     local label=""
-    if command -v sbverify >/dev/null 2>&1; then
-        local sbout
-        sbout=$(LC_ALL=C.UTF-8 sbverify --list "$kernel_path" 2>&1)
-        [ -z "${sbout%%No signature*}" ] || label="signed"
-    fi
+    [ "$(kernel_signature "$kernel_path")" = signed ] && label="signed"
 
-    printf 'KERNEL_VERSION="%s"\nKERNEL_LABEL="%s"\n' "$version" "$label" \
-        > "${kernel_path}.ver"
+    # Write to a temp file first: a full disk must not empty an existing .ver
+    local ver_file="$kernel_path.ver"
+    local tmp_file="$(stage_name "$ver_file")"
+    if printf 'KERNEL_VERSION="%s"\nKERNEL_LABEL="%s"\n' "$version" "$label" \
+        2>/dev/null > "$tmp_file" && mv -f "$tmp_file" "$ver_file"; then
+        return 0
+    fi
+    rm -f "$tmp_file"
+    warn $"Could not write %s" "$(pqw "$(basename "$ver_file")")"
 }
 
 #------------------------------------------------------------------------------
@@ -407,7 +441,7 @@ sync_slot_initrds_with_shared() {
     if syslinux_needs_slot_initrd "vmlinuz1"; then
         msg $"Copying updated %s to %s (syslinux stanza requires it)" \
             "$(pq "$INITRD_NAME")" "$(pq "initrd1.gz")"
-        do_install "$full_live_dir/$INITRD_NAME" "$slot_initrd" "$IOLD_EXT"
+        do_install "$IOLD_EXT" "$full_live_dir/$INITRD_NAME" "$slot_initrd"
     else
         msg $"Removing redundant %s (modules are in shared %s; GRUB falls back)" \
             "$(pq "initrd1.gz")" "$(pq "$INITRD_NAME")"
@@ -753,9 +787,13 @@ main() {
 
     [ "$WRITE_CONFIG" ] && write_config "$CONFIG_FILE" && exit 0
 
-    trap clean_up EXIT
-
     do_flock
+
+    # After the lock: a second start must not clean up the mounts of the first one
+    trap end_clean_up EXIT
+    trap window_closed HUP
+    # Exported: "Perform another operation?" starts the program again
+    [ -t 0 ] && export LKU_IN_WINDOW=true
 
     : ${CMDS:=all}
 
@@ -776,6 +814,9 @@ main() {
     USB_DIR=$WORK_DIR/usb
     SQFS_DIR=$WORK_DIR/linux
     BIOS_DIR=$WORK_DIR/bios
+
+    # Mounts left over from a run that was killed. We have the lock, nobody uses them
+    [ "$HAVE_FLOCK" ] && mp_cleanup "$SQFS_DIR" "$USB_DIR" "$BIOS_DIR" "$WORK_DIR"
 
     local root_dir=$SQFS_DIR
 
@@ -850,7 +891,11 @@ main() {
     #----- ALREADY-MOUNTED DIRECTORY ------------------------------------------
     elif [ -d "$DEVICE" ]; then
         live_mp=$DEVICE
-        msg $"Will use mounted directory %s" "$(pq $DEVICE)"
+        if is_mountpoint "$DEVICE"; then
+            msg $"Will use mounted directory %s" "$(pq "$DEVICE")"
+        else
+            msg $"Will use directory %s" "$(pq "$DEVICE")"
+        fi
 
     #----- LIVE-USB -----------------------------------------------------------
     else
@@ -902,7 +947,7 @@ main() {
         if [ -n "$existing_mp" ]; then
             live_mp=$existing_mp
             LKU_DID_MOUNT=false
-            msg $"Will use already-mounted device %s at %s" "$(pq $usb_dev)" "$(pq $live_mp)"
+            msg $"Will use already-mounted device %s at %s" "$(pq "$usb_dev")" "$(pq "$live_mp")"
         else
             local usb_drive=$(get_drive $usb_dev)
             umount_all $usb_drive
@@ -979,7 +1024,16 @@ main() {
 
     fi
 
-    is_mountpoint "$live_mp" || fatal "Expected %s to be a mountpoint" "$live_mp"
+    findmnt -n --target "$live_mp" >/dev/null 2>&1 || fatal $"Expected %s to be a mountpoint" "$live_mp"
+
+    # If the mount point path contains spaces, symlink it under WORK_DIR so all
+    # library functions and external tools (vmlinuz-version etc.) see a clean path.
+    # The symlink is cleaned up by clean_up() along with the rest of WORK_DIR.
+    case "$live_mp" in
+        *' '*) mkdir -p "$WORK_DIR"
+               ln -sfn "$live_mp" "$WORK_DIR/live-mp"
+               live_mp="$WORK_DIR/live-mp" ;;
+    esac
 
     show_distro_version "$live_mp"
 
@@ -1004,7 +1058,7 @@ main() {
     local ext file linuxfs_name
     for ext in "$NEW_EXT" ""; do
         file=$full_live_dir/$LINUXFS_NAME$ext
-        test -r $file || continue
+        test -r "$file" || continue
         linuxfs_name=$file
         break
     done
@@ -1349,7 +1403,8 @@ main() {
         # kernel in both slots is pointless and makes rollback a no-op).
         # Multi-kernel mode: offer all -- slots are independent.
         local _update_pool; multi_kernel && _update_pool="$boot_all" || _update_pool="$boot_new"
-        select_new_kernel new_kernel "$NEW_KERNEL" "$_update_pool" "$target_version" $"kernel being replaced"
+        select_new_kernel new_kernel "$NEW_KERNEL" "$_update_pool" "$target_version" \
+            "$(printf $"Select the kernel that replaces %s (%s)" "$target_fname" "$target_version")"
 
         new_fname=$(get_kernel_fname "$new_kernel")
         new_version=$(get_kernel_version "$new_kernel")
@@ -1358,7 +1413,7 @@ main() {
             || fatal "Missing modules directory for kernel %s" "$new_version"
 
         # Current kernel and New/Old kernel specs
-        # Multi-kernel: no .kold backup (do_install_direct); shared: backup shown
+        # Multi-kernel: no .kold backup; shared: backup shown
         local _kold_dest; multi_kernel || _kold_dest="$target_fname$KOLD_EXT"
         blurb=$(kernel_stats \
             $"Current" "$target_version" "$target_date" "$target_fname" "$_kold_dest" \
@@ -1428,7 +1483,8 @@ $(printf "${m_co}%s: %s${nc_co}" "$_lbl_mods" "$(pq "$MODS")")"
         target=$(find_kernel_fname "$target_fname" "$live_vm")
         local target_version=$(get_kernel_version "$target")
         local target_date=$(get_kernel_date "$target")
-        select_new_kernel new_kernel "$NEW_KERNEL" "$boot_all" "$target_version" $"kernel being replaced"
+        select_new_kernel new_kernel "$NEW_KERNEL" "$boot_all" "$target_version" \
+            "$(printf $"Select the kernel that replaces %s (%s)" "$target_fname" "$target_version")"
         new_fname=$(get_kernel_fname "$new_kernel")
         new_version=$(get_kernel_version "$new_kernel")
         new_date=$(get_kernel_date "$new_kernel")
@@ -1459,7 +1515,8 @@ $(printf "${m_co}%s: %s${nc_co}" "$_lbl_mods" "$(pq "$MODS")")"
         action_name=$"live kernel add"
         local _add_mark=""
         update_live && _add_mark=$(uname -r)
-        select_new_kernel new_kernel "$NEW_KERNEL" "$boot_all" "$_add_mark" $"running live kernel"
+        select_new_kernel new_kernel "$NEW_KERNEL" "$boot_all" "$_add_mark" \
+            "$(printf $"Select the kernel to add as %s" "$target_fname")"
         new_fname=$(get_kernel_fname "$new_kernel")
         new_version=$(get_kernel_version "$new_kernel")
         new_date=$(get_kernel_date "$new_kernel")
@@ -1538,7 +1595,15 @@ $(printf "${m_co}%s: %s${nc_co}" "$_lbl_mods" "$(pq "$MODS")")"
         fi
     fi
 
+    case $action in
+        update|reassign) warn_only_kernel ;;
+    esac
+    case $action in
+        update|reassign|add) warn_unsigned_kernel || offer_restart ;;
+    esac
+
     YES_no_pretend || offer_restart
+    exit_if_window_closed
 
     if [ "$action" = "remove" ]; then
         do_remove_slot "$full_live_dir" "$target_fname"
@@ -1669,26 +1734,25 @@ $(printf "${m_co}%s: %s${nc_co}" "$_lbl_mods" "$(pq "$MODS")")"
         else
             [ -z "$NO_UCODE" ] && warn $"uc-tool not found -- skipping microcode refresh"
         fi
+        check_new_initrd "$tmp_initrd_file"
     fi
     pause repack
 
     if need install; then
         if multi_kernel; then
-            # MX mode: no backups -- each slot IS its own rollback; install directly
-            do_install_direct "$tmp_initrd_file" "$targ_initrd"
-            if [ -z "$initrd_only" ]; then
-                do_install_direct "$full_boot_dir/$new_fname" "$full_live_dir/$target_fname"
+            # MX mode: no backups -- each slot IS its own rollback
+            if [ "$initrd_only" ]; then
+                do_install "" "$tmp_initrd_file" "$targ_initrd"
+            else
+                do_install "" "$tmp_initrd_file" "$targ_initrd" \
+                    "$full_boot_dir/$new_fname" "$full_live_dir/$target_fname"
                 need defrag && do_defrag "$full_live_dir"
             fi
-        elif [ "$action" = "add" ]; then
-            do_install "$tmp_initrd_file" "$targ_initrd" "$KOLD_EXT" no_warn
-            do_install "$full_boot_dir/$new_fname" "$full_live_dir/$target_fname" "$KOLD_EXT" no_warn
-            need defrag && do_defrag "$full_live_dir"
         elif [ "$initrd_only" ]; then
-            do_install "$tmp_initrd_file" "$targ_initrd"  "$IOLD_EXT"
+            do_install "$IOLD_EXT" "$tmp_initrd_file" "$targ_initrd"
         else
-            do_install "$tmp_initrd_file" "$targ_initrd"
-            do_install "$full_boot_dir/$new_fname" "$full_live_dir/$target_fname"
+            do_install "$KOLD_EXT" "$tmp_initrd_file" "$targ_initrd" \
+                "$full_boot_dir/$new_fname" "$full_live_dir/$target_fname"
             need defrag && do_defrag "$full_live_dir"
         fi
         multi_kernel && [ -z "$initrd_only" ] \
@@ -1908,19 +1972,30 @@ select_kernel_2_marked() {
     local fmt="$hi_co%s$version_co%-${w1}s $date_co%s$nc_co\n"
     local hfmt="$head_co  %s %s$nc_co\n"
     local data="$P_IFS$(printf "$hfmt" "$(rpad $w1 $"Version")" $"Date")\n"
-    local payload marker
+    local payload marker sig note cnt=0 first_ok=0
+    local lbl_signed=$"signed"
     while read f1 f2 f3; do
         [ ${#f1} -gt 0 ] || continue
+        cnt=$((cnt + 1))
         payload="$f1$IFS$f2$IFS$f3"
-        [ "$f1" = "$current_version" ] && marker="* " || marker="  "
-        data="$data$payload$P_IFS$(printf "$fmt" "$marker" "$f1" "$f3")\n"
+        [ -n "$current_version" ] && [ "$f1" = "$current_version" ] && marker="* " || marker="  "
+        sig=$(kernel_signature "$full_boot_dir/$f2") note=
+        [ "$sig" = signed ] && note="  $lbl_signed"
+        [ "$sig" != unsigned ] && [ $first_ok -eq 0 ] && first_ok=$cnt
+        data="$data$payload$P_IFS$(printf "$fmt" "$marker" "$f1" "$f3$note")\n"
     done <<< "$list"
     IFS=$orig_ifs
-    my_select $var "$title" "$data" ""
+
+    # With Secure Boot on the default is the newest kernel that is signed
+    local default=1
+    [ $first_ok -gt 1 ] && secure_boot_on && default=$first_ok
+    # The graphical menu also counts the header line
+    [ -n "$GRAPHICAL_MENUS" ] && default=$((default + 1))
+    my_select $var "$title" "$data" "" "$default"
 }
 
 select_new_kernel() {
-    local var=$1  cmd_version=$2  list=$3  current_version=$4  current_label=$5  cnt=$(count_lines "$3")
+    local var=$1  cmd_version=$2  list=$3  current_version=$4  title=$5  cnt=$(count_lines "$3")
 
     fatal_0 $cnt $"Did not find any new kernels in the boot directory"
 
@@ -1940,7 +2015,8 @@ select_new_kernel() {
 
     case $cnt in
         1)  local _auto_ver=$(get_kernel_version "$list")
-            if [ "$_auto_ver" = "$current_version" ]; then
+            # "new" means: not on the live system yet (live_vm is from main)
+            if get_kernel_version "$live_vm" | grep -qxF -- "$_auto_ver"; then
                 msg $"Found one kernel %s" "$(pq $_auto_ver)"
             else
                 msg $"Found one new kernel %s" "$(pq $_auto_ver)"
@@ -1950,11 +2026,7 @@ select_new_kernel() {
     esac
 
     local BACK_TO_MAIN=$"quit"
-    if [ -n "$current_version" ]; then
-        select_kernel_2_marked $"Please select a kernel from this list" $var "$list" "$current_version"
-    else
-        select_kernel_2 $"Please select a kernel from this list" $var "$list"
-    fi
+    select_kernel_2_marked "$title" $var "$list" "$current_version"
     [ "${!var}" = "quit" ] && offer_restart
 }
 
@@ -2031,7 +2103,7 @@ copy_modules() {
 copy_programs() {
     local from=$1  to=$2  prog=${3:-copy-initrd-programs}
     local encrypt_option=""
-    if [ "$IS_ENCRYPTED" = true ] || [ "$CMD_ENCRYPT" = true ]; then
+    if encrypted || [ "$CMD_ENCRYPT" = true ]; then
         encrypt_option="--encrypt"
     fi
     need_prog $prog
@@ -2048,49 +2120,194 @@ copy_programs() {
 }
 
 #------------------------------------------------------------------------------
-# Installs a file from "$from" to "$to".  Makes a backup of the original and
-# also makes an md5sum of the new file.
+# Name of the temp file that is written first and then renamed to $1
 #------------------------------------------------------------------------------
-do_install() {
-    local from=$1  dest=$2  old_ext=${3:-$KOLD_EXT}  no_warn=$4
-    test -f "$from" || fatal "Installation file %s does not exist" "$from"
+stage_name() { echo "$(dirname "$1")/$STAGE_PRE$(basename "$1")" ;}
 
-    # install <filename>
-    msg $"install %s" "$(pq $(basename $dest))"
-    #msg "install %s --> %s" "$from" "$dest"
+#------------------------------------------------------------------------------
+# File size in KiB rounded up; 0 if there is no such file
+#------------------------------------------------------------------------------
+size_kib() {
+    local size=$(stat -L -c %s "$1" 2>/dev/null)
+    echo $(( (${size:-0} + 1023) / 1024 ))
+}
 
-    if test -e "$dest"; then
-        if [ -n "${dest%%*$old_ext}" ]; then
-            local backup="$dest$old_ext"
-            # msg "backing up %s to %s" "$(pq $(basename "$dest"))" "$(pq $(basename "$backup"))"
-            cmd mv "$dest" "$backup"
-        else
-            warn $"Overwriting backup"
-        fi
-    else
-        [ "$no_warn" ] || warn $"Target file %s does not exist" "$dest"
-    fi
+free_kib() { df -Pk "$1" | awk 'END{print $4}' ;}
 
-    cmd cp "$from" "$dest"
-
-    local md5_file=$dest$MD5_EXT
-    #test -e $md5_file && cmd mv $md5_file $dest$old_ext$MD5_EXT
-    local md5_sum=$(cd $(dirname $dest) && md5sum $(basename $dest))
-    cmd write_file "$md5_file" "$md5_sum"
+#------------------------------------------------------------------------------
+# The new initrd is built in a tmpfs (RAM).  unpack-initrd does not report write
+# errors, so stop here if the tmpfs is full: the file is most likely cut off.
+#------------------------------------------------------------------------------
+check_new_initrd() {
+    local file=$1
+    [ "$PRETEND_MODE" ] && return
+    test -s "$file" || fatal $"Could not create the new initrd"
+    [ $(free_kib "$(dirname "$file")") -ge 1024 ] \
+        || fatal $"Not enough free memory (RAM) to create the new initrd"
 }
 
 #------------------------------------------------------------------------------
-# Like do_install but overwrites directly without creating a backup.
-# Used in multi-kernel mode: each slot is independent, boot another to recover.
+# Usage: do_install <old-ext> <from> <dest> [<from> <dest>]
+#
+# Install new files (initrd + vmlinuz) and their .md5 files so that a power cut,
+# a pulled usb-stick or a full disk never leaves a cut-off file under a name we
+# boot from:
+#   1) check the free space before anything is changed
+#   2) write all new files under a temp name, flush them, compare them
+#   3) only then rename them to the real names
+#
+# If <old-ext> is given then existing files are kept as <dest><old-ext>.
+#
+# If there is no room for all new files next to the old ones (standard encrypted
+# live-usb) then do steps 2) + 3) for one file after the other.  The files are
+# always complete but between the two renames they don't match.
 #------------------------------------------------------------------------------
-do_install_direct() {
-    local from=$1  dest=$2
-    test -f "$from" || fatal "Installation file %s does not exist" "$from"
-    msg $"install %s" "$(pq $(basename $dest))"
-    cmd cp "$from" "$dest"
-    local md5_file=$dest$MD5_EXT
-    local md5_sum=$(cd $(dirname $dest) && md5sum $(basename $dest))
-    cmd write_file "$md5_file" "$md5_sum"
+do_install() {
+    local old_ext=$1 ; shift
+    local dir=$(dirname "$2")
+    local slack=1024 need_all=0 need_each=0 gained=0 old_backups=0
+    local from dest size i
+
+    local -a pairs=("$@")
+    for ((i = 0; i < ${#pairs[@]}; i += 2)); do
+        from=${pairs[i]}  dest=${pairs[i+1]}
+        if ! test -f "$from"; then
+            [ "$PRETEND_MODE" ] || fatal $"Installation file %s does not exist" "$from"
+        fi
+        size=$(size_kib "$from")
+        need_all=$((need_all + size))
+        [ $((size - gained)) -gt $need_each ] && need_each=$((size - gained))
+        # Without a backup the old file is gone before the next one is written
+        [ "$old_ext" ] || gained=$((gained + $(size_kib "$dest") - size))
+        [ "$old_ext" ] && old_backups=$((old_backups + $(size_kib "$dest$old_ext")))
+    done
+
+    if [ "$PRETEND_MODE" ]; then
+        for ((i = 0; i < ${#pairs[@]}; i += 2)); do
+            msg $"install %s" "$(pq "$(basename "${pairs[i+1]}")")"
+        done
+        return
+    fi
+
+    # Left over from an interrupted run (clean_up uses STAGE_DIR, ex: Ctrl-C)
+    STAGE_DIR=$dir
+    rm -f "$dir/$STAGE_PRE"*
+
+    local free=$(free_kib "$dir")
+    if [ "$old_ext" -a $free -lt $((need_all + slack)) \
+        -a $((free + old_backups)) -ge $((need_all + slack)) ]; then
+        # These get replaced anyway.  The current files are still in place.
+        for ((i = 0; i < ${#pairs[@]}; i += 2)); do
+            cmd rm -f "${pairs[i+1]}$old_ext"
+        done
+        sync -f "$dir"
+        free=$(free_kib "$dir")
+    fi
+
+    if [ $free -ge $((need_all + slack)) ]; then
+        stage_files  "${pairs[@]}"
+        commit_files "$old_ext" "${pairs[@]}"
+
+    elif [ -z "$old_ext" -a ${#pairs[@]} -gt 2 -a $free -ge $((need_each + slack)) ]; then
+        warn $"Little free space.  Do not unplug or power off until this is done!"
+        for ((i = 0; i < ${#pairs[@]}; i += 2)); do
+            stage_files  "${pairs[@]:i:2}"
+            commit_files "$old_ext" "${pairs[@]:i:2}"
+        done
+
+    else
+        [ -z "$old_ext" ] && need_all=$need_each
+        fatal $"Not enough free space on the live system.  Needed: %s MiB, free: %s MiB.  Nothing was changed." \
+            "$(( (need_all + slack + 1023) / 1024 ))" "$((free / 1024))"
+    fi
+}
+
+#------------------------------------------------------------------------------
+# Usage: stage_files <from> <dest> [<from> <dest>]
+# Write temp files on the target, flush them to the device, read them back.
+#------------------------------------------------------------------------------
+stage_files() {
+    local from dest temp sum
+    while [ $# -gt 0 ]; do
+        from=$1  dest=$2 ; shift 2
+        temp=$(stage_name "$dest")
+
+        msg $"install %s" "$(pq "$(basename "$dest")")"
+        cmd cp "$from" "$temp" && cmd sync "$temp"  || stage_failed "$dest"
+
+        # Drop the cache of this file so we compare with what is on the device
+        dd if="$temp" iflag=nocache count=0 &>/dev/null
+        cmd cmp "$from" "$temp"                     || stage_failed "$dest"
+
+        sum=$(md5sum < "$from" | cut -d" " -f1)
+        cmd write_file "$temp$MD5_EXT" "$sum  $(basename "$dest")" \
+            && test -s "$temp$MD5_EXT" && cmd sync "$temp$MD5_EXT" || stage_failed "$dest"
+    done
+}
+
+stage_failed() {
+    local dest=$1
+    rm -f "$(dirname "$dest")/$STAGE_PRE"*
+    fatal $"Could not write the new %s.  The old file was kept." "$(basename "$dest")"
+}
+
+#------------------------------------------------------------------------------
+# Usage: commit_files <old-ext> <from> <dest> [<from> <dest>]
+# All new files are complete on the device: rename them.
+#------------------------------------------------------------------------------
+commit_files() {
+    local old_ext=$1  dest temp ; shift
+    while [ $# -gt 0 ]; do
+        dest=$2 ; shift 2
+        temp=$(stage_name "$dest")
+        if [ "$old_ext" ] && test -e "$dest"; then
+            # A hard link so there is always a file with the real name.
+            # No hard links on fat: rename
+            cmd ln -f "$dest" "$dest$old_ext" \
+                || cmd mv -f "$dest" "$dest$old_ext" \
+                || stage_failed "$dest"
+        fi
+        cmd mv -f "$temp" "$dest" || stage_failed "$dest"
+        cmd mv -f "$temp$MD5_EXT" "$dest$MD5_EXT"
+    done
+    cmd sync -f "$(dirname "$dest")"
+}
+
+#------------------------------------------------------------------------------
+# Multi-kernel mode has no backup: say so if the only kernel gets replaced.
+# Uses variables of main() (dynamic scope).
+#------------------------------------------------------------------------------
+warn_only_kernel() {
+    multi_kernel                         || return
+    [ $(count_lines "$live_vm") -eq 1 ]  || return
+    [ "$new_version" = "$target_version" ] && return
+
+    warn $"This replaces %s, the only kernel on this live system.  No backup is kept." "$(vq "$target_version")"
+
+    find_next_free_slot "$full_live_dir" >/dev/null || return
+    # The new initrd does not exist yet, assume the size of the current one
+    local need=$(( $(size_kib "$full_live_dir/$(kernel_to_initrd "$target_fname")") \
+        + $(size_kib "$full_boot_dir/$new_fname") + 2048 ))
+    if [ $(free_kib "$full_live_dir") -ge $need ]; then
+        # Use the same words as in the menu entry "Add new kernel to vmlinuz1"
+        msg $"To keep it, answer %s and select %s instead." "$(pq $"no")" "$(pq $"Add new kernel")"
+    else
+        msg $"There is not enough free space to keep it and add a second kernel."
+    fi
+}
+
+#------------------------------------------------------------------------------
+# Return 1 if the user does not want to install an unsigned kernel.
+# Uses variables of main() (dynamic scope).
+#------------------------------------------------------------------------------
+warn_unsigned_kernel() {
+    [ "$(kernel_signature "$full_boot_dir/$new_fname")" = unsigned ] || return 0
+
+    secure_boot_on || return 0
+
+    warn $"Kernel %s is not signed and Secure Boot is on.\nThis kernel will not boot unless you turn Secure Boot off." "$(vq "$new_version")"
+    [ "$AUTO_MODE" ] && return 0
+    yes_NO $"Do you want to install this unsigned kernel anyway?"
 }
 
 #------------------------------------------------------------------------------
@@ -2127,7 +2344,7 @@ do_rollback() {
     for dest in "$the_initrd" "$the_vmlinuz"; do
         md5_file=$dest$MD5_EXT
         #test -e $md5_file && cmd mv $md5_file $dest$KOLD_EXT$MD5_EXT
-        md5_sum=$(cd $(dirname $dest) && md5sum $(basename $dest))
+        md5_sum=$(cd "$(dirname "$dest")" && md5sum "$(basename "$dest")")
         cmd write_file "$md5_file" "$md5_sum"
     done
 }
@@ -2176,6 +2393,9 @@ msg_kernel() {
 #------------------------------------------------------------------------------
 my_done() {
     local action=$1
+
+    # Say "done" only after everything is on the device
+    [ "$PRETEND_MODE" ] || sync -f "$full_live_dir"
     echo
     if [ "$PRETEND_MODE" ]; then
         # "pretend mode" goes through the steps withoute altering your system
@@ -2183,8 +2403,38 @@ my_done() {
         Shout "%s %s %s (%s)." "$ME" "$(pqb $action)" $"done" "$(pqb "$in_pretend")"
     else
         Shout "%s %s %s." "$ME" "$(pqb $action)" $"done"
+        show_live_kernels
     fi
     offer_restart
+}
+
+#------------------------------------------------------------------------------
+# Show the kernels that are now on the live system.  Read the files again so we
+# show what is really there.  Uses variables of main() (dynamic scope).
+#------------------------------------------------------------------------------
+show_live_kernels() {
+    # Not "list": fix_kernel_dates has a local variable with that name
+    local now_vm version fname date note w1=5 w2=5
+    now_vm=$($VM_VERSION_PROG -nsr --delimit="$K_IFS" "$full_live_dir") || return
+    now_vm=$(sed /memtest/Id <<<"$now_vm")
+    fix_kernel_dates now_vm "$full_live_dir"
+    now_vm=$(find_kernel_fname "$both_vm" "$now_vm" | sort -t"$K_IFS" -k2,2)
+    [ "$now_vm" ] || return
+
+    while IFS=$K_IFS read -r version fname date; do
+        [ $w1 -lt ${#fname}   ] && w1=${#fname}
+        [ $w2 -lt ${#version} ] && w2=${#version}
+    done <<<"$now_vm"
+
+    echo
+    msg $"Kernels on this live system:"
+    while IFS=$K_IFS read -r version fname date; do
+        note=
+        [ "$(kernel_signature "$full_live_dir/$fname")" = signed ] && note="  "$"signed"
+        printf "  $fname_co%-${w1}s  $version_co%-${w2}s  $date_co%s%s$nc_co\n" \
+            "$fname" "$version" "$date" "$note"
+    done <<<"$now_vm"
+    echo
 }
 
 #------------------------------------------------------------------------------
@@ -2192,8 +2442,10 @@ my_done() {
 # Used when the user quits the menu or cancels a pending action.
 #------------------------------------------------------------------------------
 offer_restart() {
+    # Unmount before we ask: this question may stay open when the user shuts down
+    clean_up
     if YES_no $"Perform another operation?"; then
-        clean_up
+        exit_if_window_closed
         # Replay original args minus any --device/-d, then add confirmed device.
         # This preserves --shared-initrd, --multi-kernel, -VV, etc. across restarts.
         local args=() arg skip_next=false
@@ -2259,6 +2511,7 @@ count_kernels() {
 #------------------------------------------------------------------------------
 do_remaster() {
     YES_no $"Would you like to do a remaster now?" || return
+    exit_if_window_closed
     live-remaster --cli
     shout $"Ready to restart %s" "$ME"
     press_enter
@@ -2279,10 +2532,40 @@ my_exit() {
 }
 
 #------------------------------------------------------------------------------
-# Trapped on exit.  Umount (order is vital!) remove the work_dir and remove
+# The terminal window was closed. HUP can arrive more than once, a second one must
+# not interrupt the clean up.
+#------------------------------------------------------------------------------
+window_closed() {
+    [ "$WINDOW_CLOSED" ] && return
+    WINDOW_CLOSED=true
+    exit 129
+}
+
+#------------------------------------------------------------------------------
+# A closed window answers a question like <Enter>, and HUP can arrive later than that
+# answer. Never go on with the default when nobody is there.
+#------------------------------------------------------------------------------
+exit_if_window_closed() {
+    [ "$LKU_IN_WINDOW" ] || return 0
+    [ -t 0 ] || exit 129
+}
+
+#------------------------------------------------------------------------------
+# Trapped on exit. Nothing may interrupt the clean up. Only once: after unflock
+# the work dir may belong to another process.
+#------------------------------------------------------------------------------
+end_clean_up() {
+    trap '' HUP INT TERM
+    [ "$CLEANED_UP" ] && return
+    clean_up
+}
+
+#------------------------------------------------------------------------------
+# Umount (order is vital!) remove the work_dir and remove
 # the lock file.
 #------------------------------------------------------------------------------
 clean_up() {
+    [ "$STAGE_DIR" ] && rm -f "$STAGE_DIR/$STAGE_PRE"*
     sync
     lib_clean_up
     # Only unmount USB_DIR if we mounted it ourselves; leave GIO/external mounts alone
@@ -2295,6 +2578,7 @@ clean_up() {
     [ "$LKU_TORAM_MOUNT" = true ] && umount "$LIVE_MP" 2>/dev/null
     test -d $WORK_DIR && rmdir $WORK_DIR
     luks_close $LUKS_NAME
+    CLEANED_UP=true
     unflock
 }
 
@@ -2393,6 +2677,50 @@ do_defrag() {
         \( -name "vmlinuz" -o -name "vmlinuz[1-9]" \
         -o -name "initrd.gz" -o -name "initrd[1-9].gz" \) 2>/dev/null)
     [ -n "$files" ] && cmd $prog $opts $files
+}
+
+# Override lib find_live_boot_dir: use find -L so symlink starting points are
+# traversed (needed when live_mp is a no-space symlink into a path with spaces).
+find_live_boot_dir() {
+    local var=$1  mp=$2  fname=$3  title=$4  min_size=${5:-$MIN_LINUXFS_SIZE}
+    [ ${#title} -eq 0 ] && title=$"Please select the live boot directory"
+
+    local find_opts="-maxdepth 2 -mindepth 2 -type f -name $fname -size +$MIN_LINUXFS_SIZE"
+
+    local list=$(find -L "$mp" $find_opts | sed -e "s|^$mp||" -e "s|/$fname$||")
+    case $(count_lines "$list") in
+        0) return 1 ;;
+        1) eval $var=\$list
+           return 0 ;;
+    esac
+    local dir menu
+    while read dir; do
+        menu="$menu$dir$P_IFS$dir\n"
+    done<<Live_Boot_Dir
+$(echo "$list")
+Live_Boot_Dir
+
+    if ! q_mode gui; then
+        my_select $var "$title" "$menu"
+        return 0
+    fi
+
+    need_prog "$VM_VERSION_PROG"
+
+    local cnt=0 the_dir
+    while read dir; do
+       $VM_VERSION_PROG -c "$mp$dir" &>/dev/null || continue
+       cnt=$((cnt + 1))
+       the_dir=$dir
+    done<<Live_Boot_Dir
+$(echo "$list")
+Live_Boot_Dir
+
+    case $cnt in
+        0) return 2 ;;
+        1) eval $var=\$the_dir ;;
+        *) return 3 ;;
+    esac
 }
 
 set_colors
