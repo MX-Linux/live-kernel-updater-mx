@@ -1,3 +1,41 @@
+live-kernel-updater (26.12.1) mx; urgency=medium
+
+  * Robust update of the live-usb: the new kernel and initrd are written,
+    flushed to the device and verified first, and only then put in place.
+    This protects the live-usb if the power fails or it is unplugged
+  * Check the free space before anything is changed, with a clear message
+    about the needed and the available space
+  * Support encrypted live-usbs with little free space on the boot partition:
+    kernel and initrd are updated one after the other
+  * Copy cryptsetup into the initrd of every encrypted live-usb
+  * Verify that the new initrd is complete before it is installed
+  * "Done" now means: everything is safely stored on the device
+  * Secure Boot: signed kernels are marked in the kernel lists.  With Secure
+    Boot on, the newest signed kernel is the default, and an unsigned kernel
+    is installed only after an extra confirmation
+  * Clear titles in the kernel list: shows if a kernel is replaced or added,
+    and which slot is used
+  * Recommend "Add new kernel" before the only kernel on the live system is
+    replaced, if there is enough free space
+  * Show an overview of all kernels on the live system after each operation
+  * Everything is unmounted before "Perform another operation?" is asked, so
+    the system can be restarted right away
+  * A second start while the program is already running leaves the first one
+    undisturbed
+  * Clean up also when the terminal window is closed, the next start just works
+  * When the terminal window is closed at a question, the program ends and
+    nothing is changed
+  * "Found one new kernel" is shown only for kernels that are really new on
+    the live system
+  * --device=DIR: message and man page now explain that any directory can be
+    used, for example an extracted ISO
+  * Shared initrd mode (antiX): robust update of the boot files.  The new
+    kernel and initrd are written and verified first, and the previous ones
+    are kept as .kold/.iold backups for rollback
+  * Man page: new sections "Safe writing and free space" and "Secure Boot"
+
+ -- fehlix <fehlix@mxlinux.org>  Fri, 01 Jan 2027 06:00:26 -0500
+
 live-kernel-updater (26.06.2) mx; urgency=medium
 
   * Add per-vendor microcode injection toggle to TUI action menu: two entries
